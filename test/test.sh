@@ -126,6 +126,105 @@ write_info_plist() {
 EOF
 }
 
+make_codeless_bundle() {
+  local c=$1/Contents
+  mkdir -p "$c/Resources"
+  cat > "$c/Info.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>com.example.resources</string>
+  <key>CFBundlePackageType</key><string>BNDL</string>
+</dict></plist>
+EOF
+  echo data > "$c/Resources/data.txt"
+}
+
+check_codeless_bundle() {
+  local name=Fixture.bundle
+  local bundle=resigned/$name
+  local c=$bundle/Contents
+
+  echo "Signing codeless bundle and checking: $name"
+  rm -rf "$bundle"
+  make_codeless_bundle "$bundle"
+
+  local fail=0
+  local info
+  # Swift Build passes entitlements even for targets with only resources.
+  if ! "$OUR_CODESIGN" --force --sign - --entitlements entitlements.plist \
+      --timestamp=none --generate-entitlement-der "$bundle"; then
+    echo "FAIL: our codesign failed on $name"
+    fail=1
+  elif ! "$APPLE_CODESIGN" --verify --strict -vvv "$bundle"; then
+    echo "FAIL: codesign --verify --strict rejected $name"
+    fail=1
+  elif ! info=$("$APPLE_CODESIGN" -dvv "$bundle" 2>&1) ||
+       ! grep -Fxq 'Identifier=com.example.resources' <<<"$info"; then
+    echo "FAIL: incorrect identifier for $name"
+    fail=1
+  fi
+
+  if [ "$fail" -eq 0 ]; then
+    if "$OUR_CODESIGN" -s - "$bundle" 2>/dev/null; then
+      echo "FAIL: replaced an existing signature without --force"
+      fail=1
+    fi
+
+    echo changed > "$c/Resources/data.txt"
+    if "$APPLE_CODESIGN" --verify --strict "$bundle" 2>/dev/null; then
+      echo "FAIL: modified resource passed verification"
+      fail=1
+    fi
+  fi
+
+  if ! "$OUR_CODESIGN" -f -s - -i com.example.custom -o runtime "$bundle"; then
+    echo "FAIL: runtime signing failed on $name"
+    fail=1
+  elif ! "$OUR_CODESIGN" -f -s - --preserve-metadata=identifier,flags,entitlements "$bundle"; then
+    echo "FAIL: preserving metadata failed on $name"
+    fail=1
+  elif ! "$APPLE_CODESIGN" --verify --strict "$bundle"; then
+    echo "FAIL: codesign rejected re-signed $name"
+    fail=1
+  elif ! info=$("$APPLE_CODESIGN" -dvv "$bundle" 2>&1) ||
+       ! grep -Fxq 'Identifier=com.example.custom' <<<"$info" ||
+       ! grep -q 'flags=.*runtime' <<<"$info"; then
+    echo "FAIL: identifier or runtime flag not preserved for $name"
+    fail=1
+  else
+    echo >> "$c/Info.plist"
+    if "$APPLE_CODESIGN" --verify --strict "$bundle" 2>/dev/null; then
+      echo "FAIL: modified Info.plist passed verification"
+      fail=1
+    fi
+  fi
+
+  # Replacing an Apple multi-digest signature must drop its alternate CodeDirectory.
+  if ! "$APPLE_CODESIGN" -f -s - --digest-algorithm=sha256,sha384 "$bundle" ||
+     ! "$APPLE_CODESIGN" --verify --strict "$bundle"; then
+    echo "FAIL: could not create a multi-digest signature for $name"
+    fail=1
+  elif ! "$OUR_CODESIGN" -f -s - "$bundle" ||
+       ! "$APPLE_CODESIGN" --verify --strict "$bundle"; then
+    echo "FAIL: replacing the multi-digest signature failed for $name"
+    fail=1
+  fi
+
+  write_info_plist "$c/Info.plist" com.example.resources Missing
+  if "$OUR_CODESIGN" -f -s - "$bundle" 2>/dev/null; then
+    echo "FAIL: signed a bundle with a missing declared executable"
+    fail=1
+  fi
+
+  if [ "$fail" -eq 0 ]; then
+    echo "OK: $name"
+  else
+    failures+=("$name")
+  fi
+
+  echo
+}
+
 make_bundle_fixture() {
   local app=$1
   rm -rf "$app"
@@ -180,6 +279,8 @@ make_bundle_fixture() {
   printf '#!/bin/sh\necho x\n' > "$c/MacOS/script.sh"
   chmod +x "$c/MacOS/script.sh"
 
+  make_codeless_bundle "$c/PlugIns/Fixture.bundle"
+
   # Nested XPC service
   local xpc=$c/XPCServices/Svc.xpc
   mkdir -p "$xpc/Contents/MacOS" "$xpc/Contents/Resources"
@@ -197,6 +298,7 @@ check_bundle() {
   make_bundle_fixture "$app"
 
   local fail=0
+  local info
   if ! $OUR_CODESIGN -s - "$app"; then
     echo "FAIL: our codesign failed on $name"
     fail=1
@@ -205,13 +307,28 @@ check_bundle() {
     fail=1
   fi
 
+  # Re-signing the app must also propagate runtime to its codeless plug-in.
+  if [ "$fail" -eq 0 ]; then
+    if ! "$OUR_CODESIGN" -f -s - -o runtime "$app"; then
+      echo "FAIL: runtime signing failed on $name"
+      fail=1
+    elif ! "$APPLE_CODESIGN" --verify --deep --strict "$app"; then
+      echo "FAIL: codesign rejected re-signed $name"
+      fail=1
+    elif ! info=$("$APPLE_CODESIGN" -dvv "$app/Contents/PlugIns/Fixture.bundle" 2>&1) ||
+         ! grep -q 'flags=.*runtime' <<<"$info"; then
+      echo "FAIL: missing runtime flag on codeless plug-in in $name"
+      fail=1
+    fi
+  fi
+
   # Nested components must carry their own identifiers, and the outer seal
   # must record them as cdhash entries rather than plain file hashes.
   if [ "$fail" -eq 0 ]; then
     local cr=$app/Contents/_CodeSignature/CodeResources
     for entry in Frameworks/Foo.framework Frameworks/libnested.dylib \
                  Frameworks/hs/hs Frameworks/hs/libextension.dylib \
-                 XPCServices/Svc.xpc MacOS/helper; do
+                 XPCServices/Svc.xpc PlugIns/Fixture.bundle MacOS/helper; do
       if ! grep -A2 "<key>$entry</key>" "$cr" | grep -q '<key>cdhash</key>'; then
         echo "FAIL: no cdhash entry for $entry in $name"
         fail=1
@@ -252,7 +369,6 @@ check_bundle() {
                 "$app/Contents/XPCServices/Svc.xpc:com.example.svc"; do
       local path=${pair%%:*} id=${pair##*:}
       # Capture first: grep -q closing the pipe early trips pipefail.
-      local info
       info=$($APPLE_CODESIGN -dvvv "$path" 2>&1)
       if ! grep -q "^Identifier=$id\$" <<<"$info"; then
         echo "FAIL: $path does not have identifier $id"
@@ -287,6 +403,7 @@ for f in "${files[@]}"; do
   resign_with_der_entitlements "$f" entitlements.plist
 done
 
+check_codeless_bundle
 check_bundle
 
 if [ "${#failures[@]}" -eq 0 ]; then

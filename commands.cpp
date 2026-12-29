@@ -1,5 +1,7 @@
 #include <algorithm>
 #include <cstring>
+#include <dirent.h>
+#include <fcntl.h>
 #include <memory>
 #include <string>
 #include <sstream>
@@ -336,6 +338,23 @@ struct ExistingSignature {
     uint32_t runtime = 0;
 };
 
+// Shared by embedded Mach-O signatures and standalone CodeDirectory files.
+static void readCodeDirectory(const char *data, size_t size, ExistingSignature &out) {
+    if (size < 44 || readBE32(data) != CSMAGIC_CODEDIRECTORY || readBE32(data + 4) != size) {
+        throw std::runtime_error{"invalid CodeDirectory"};
+    }
+    uint32_t identOffset = readBE32(data + 20);
+    if (identOffset < 44 || identOffset >= size ||
+        !std::memchr(data + identOffset, 0, size - identOffset)) {
+        throw std::runtime_error{"invalid CodeDirectory identifier"};
+    }
+    out.identifier = data + identOffset;
+    out.flags = readBE32(data + 12);
+    if (readBE32(data + 8) >= 0x20500 && size >= 92) {
+        out.runtime = readBE32(data + 88);
+    }
+}
+
 // Read identifier / entitlements XML / flags / runtime from the first
 // architecture slice that has an embedded SuperBlob. Returns present=false if
 // the binary isn't signed at all.
@@ -367,19 +386,7 @@ static ExistingSignature readExistingSignature(const std::string &filename) {
             if (blobOff + blobLen > buf.size()) continue;
 
             if (blobMagic == CSMAGIC_CODEDIRECTORY) {
-                if (blobLen < 44) continue;
-                uint32_t version = readBE32(buf.data() + blobOff + 8);
-                out.flags = readBE32(buf.data() + blobOff + 12);
-                uint32_t identOffset = readBE32(buf.data() + blobOff + 20);
-                if (identOffset < blobLen) {
-                    const char *id = buf.data() + blobOff + identOffset;
-                    size_t maxLen = blobLen - identOffset;
-                    size_t idLen = ::strnlen(id, maxLen);
-                    out.identifier.assign(id, idLen);
-                }
-                if (version >= 0x20500 && blobLen >= 92) {
-                    out.runtime = readBE32(buf.data() + blobOff + 88);
-                }
+                readCodeDirectory(buf.data() + blobOff, blobLen, out);
             } else if (blobMagic == CSMAGIC_EMBEDDED_ENTITLEMENTS) {
                 if (blobLen >= 8) {
                     out.entitlementsXml.assign(
@@ -508,6 +515,64 @@ static void writeFileBytes(const std::string &path, const std::string &bytes) {
     }
 }
 
+// Apple stores alternate CodeDirectories as CodeRequirements-1, -2, etc.
+// Our SHA-256 signature replaces them with a single CodeDirectory.
+static void removeAlternateCodeDirectories(const std::string &sigDir) {
+    int fd = open(sigDir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+    std::unique_ptr<DIR, decltype(&closedir)> dir(fd < 0 ? nullptr : fdopendir(fd), closedir);
+    if (!dir) {
+        int error = errno;
+        if (fd >= 0) close(fd);
+        throw std::runtime_error{"opening '" + sigDir + "': " + strerror(error)};
+    }
+
+    const std::string prefix = "CodeRequirements-";
+    for (;;) {
+        errno = 0;
+        auto entry = readdir(dir.get());
+        if (!entry) {
+            if (errno) throw std::runtime_error{"reading '" + sigDir + "': " + strerror(errno)};
+            break;
+        }
+        std::string name = entry->d_name;
+        if (name.compare(0, prefix.size(), prefix) == 0 && name.size() > prefix.size() &&
+            name.find_first_not_of("0123456789", prefix.size()) == std::string::npos) {
+            if (unlinkat(fd, name.c_str(), 0) != 0) {
+                throw std::runtime_error{"removing '" + sigDir + "/" + name + "': " + strerror(errno)};
+            }
+        }
+    }
+}
+
+// Like Apple's BundleDiskRep, use Info.plist as the entire, unpaged
+// executable and store the signature components alongside CodeResources.
+// There is no Mach-O to carry entitlements or an embedded SuperBlob.
+static void signCodelessBundle(const Bundle &bundle, const Commands::SignOptions &options,
+                               const std::string &codeResources) {
+    std::string dir = bundle.contentsRoot + "/_CodeSignature/";
+    std::string info = readFile(bundle.infoPlistPath);
+    Hash infoHash{info};
+    Requirements requirements;
+    std::ostringstream req;
+    requirements.emit(req);
+
+    CodeDirectory cd;
+    cd.identifier = options.identifier;
+    // No Mach-O SDK version to record for a codeless bundle.
+    if (options.hardenedRuntime) cd.data.flags |= CS_RUNTIME;
+    cd.setCodeLimit(info.size());
+    cd.addCodeHash(infoHash);
+    cd.setSpecialHash(1, infoHash);
+    cd.setSpecialHash(CSSLOT_REQUIREMENTS, Hash{req.str()});
+    cd.setSpecialHash(3, Hash{codeResources});
+    std::ostringstream directory;
+    cd.emit(directory);
+
+    writeFileBytes(dir + "CodeRequirements", req.str());
+    writeFileBytes(dir + "CodeSignature", "");
+    writeFileBytes(dir + "CodeDirectory", directory.str());
+}
+
 int Commands::codesign(const CodesignOptions &options, const std::string &filename) {
     Bundle bundle = detectBundle(filename);
 
@@ -517,13 +582,25 @@ int Commands::codesign(const CodesignOptions &options, const std::string &filena
     bool needPreserve = options.preserveIdentifier
                         || options.preserveEntitlements
                         || options.preserveFlags;
-    if (needPreserve) {
-        preserved = readExistingSignature(bundle.binaryPath);
-        if (!preserved.present) {
-            throw std::runtime_error{
-                    "--preserve-metadata: '" + bundle.binaryPath
-                    + "' has no existing signature to preserve from"};
+    if (bundle.isCodeless()) {
+        std::string path = bundle.contentsRoot + "/_CodeSignature/CodeDirectory";
+        if (access(path.c_str(), F_OK) == 0) {
+            if (!options.force) {
+                throw std::runtime_error{"bundle is already signed. pass -f to sign regardless."};
+            }
+            if (needPreserve) {
+                std::string data = readFile(path);
+                readCodeDirectory(data.data(), data.size(), preserved);
+                preserved.present = true;
+            }
         }
+    } else if (needPreserve) {
+        preserved = readExistingSignature(bundle.binaryPath);
+    }
+    if (needPreserve && !preserved.present) {
+        throw std::runtime_error{
+                "--preserve-metadata: '" + filename
+                + "' has no existing signature to preserve from"};
     }
 
     std::string identifier = options.identifier;
@@ -531,7 +608,9 @@ int Commands::codesign(const CodesignOptions &options, const std::string &filena
         identifier = preserved.identifier;
     }
     if (identifier.empty()) identifier = bundle.identifier;
-    if (identifier.empty()) identifier = inferIdentifier(bundle.binaryPath);
+    if (identifier.empty()) {
+        identifier = inferIdentifier(bundle.isCodeless() ? bundle.root : bundle.binaryPath);
+    }
 
     SignOptions signTemplate{};
     signTemplate.identifier = identifier;
@@ -569,8 +648,13 @@ int Commands::codesign(const CodesignOptions &options, const std::string &filena
         Commands::codesign(nestedOpts, nestedPath);
 
         Bundle nestedBundle = detectBundle(nestedPath);
-        nestedHashes.push_back(
-                NestedCdHash{rel, computeCDHashes(nestedBundle.binaryPath)});
+        if (nestedBundle.isCodeless()) {
+            Hash h{readFile(nestedBundle.contentsRoot + "/_CodeSignature/CodeDirectory")};
+            nestedHashes.push_back(
+                    NestedCdHash{rel, {std::vector<uint8_t>(h.bytes, h.bytes + 20)}});
+        } else {
+            nestedHashes.push_back(NestedCdHash{rel, computeCDHashes(nestedBundle.binaryPath)});
+        }
     }
 
     std::string codeResources = generateCodeResources(bundle, nestedHashes);
@@ -579,8 +663,16 @@ int Commands::codesign(const CodesignOptions &options, const std::string &filena
         throw std::runtime_error{
                 std::string{"mkdir '" + sigDir + "': "} + strerror(errno)};
     }
+    if (bundle.isCodeless() && options.force) {
+        removeAlternateCodeDirectories(sigDir);
+    }
     std::string crPath = sigDir + "/CodeResources";
     writeFileBytes(crPath, codeResources);
+
+    if (bundle.isCodeless()) {
+        signCodelessBundle(bundle, signTemplate, codeResources);
+        return 0;
+    }
 
     signTemplate.infoPlistPath = bundle.infoPlistPath;
     signTemplate.codeResourcesPath = crPath;
