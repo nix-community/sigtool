@@ -180,6 +180,10 @@ Bundle detectBundle(const std::string& rawPath) {
         }
         b.binaryPath = b.contentsRoot + "/MacOS/" + execName;
         if (!isFile(b.binaryPath)) {
+            if (endsWith(path, ".bundle") && values[1].empty()) {
+                b.binaryPath.clear();
+                return b;
+            }
             throw std::runtime_error{
                     "bundle executable not found: '" + b.binaryPath + "'"};
         }

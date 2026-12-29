@@ -19,7 +19,7 @@ struct Bundle {
     //   Single     -> empty
     std::string contentsRoot;
 
-    // Inner Mach-O binary (the only path actually signed).
+    // Empty for codeless bundles.
     std::string binaryPath;
 
     // Info.plist path (empty for Single, or if the bundle has none).
@@ -27,6 +27,8 @@ struct Bundle {
 
     // CFBundleIdentifier from Info.plist (empty if not derivable).
     std::string identifier;
+
+    bool isCodeless() const { return type == Type::App && binaryPath.empty(); }
 };
 
 // Detect a bundle structure from a path. If `path` is a regular file, returns
