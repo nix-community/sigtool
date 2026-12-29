@@ -20,11 +20,13 @@ static int run(int argc, char **argv) {
     std::string identity, identifier, entitlements, timestamp, optionsFlags,
             preserveMetadata;
     bool force = false;
+    unsigned verbosity = 0;
     bool generateEntitlementDER = false;
     std::vector<std::string> files;
     app.add_option("-s,--sign", identity, "Code signing identity")->required();
     app.add_option("-i,--identifier", identifier, "File identifier");
     app.add_flag("-f,--force", force, "Replace any existing signatures");
+    app.add_flag("-v,--verbose", verbosity, "Report each signed file on stderr");
     app.add_option("--entitlements", entitlements, "Entitlements plist");
     app.add_flag("--generate-entitlement-der", generateEntitlementDER,
                  "Also embed DER-encoded entitlements");
@@ -110,7 +112,10 @@ static int run(int argc, char **argv) {
     };
 
     for (const auto &f : files) {
-	SigTool::Commands::codesign(options, f);
+        SigTool::Commands::codesign(options, f);
+        if (verbosity > 0) {
+            std::cerr << f << ": signed" << std::endl;
+        }
     }
 
     return 0;

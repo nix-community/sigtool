@@ -51,6 +51,7 @@ Options:
   -s TEXT REQUIRED            Code signing identity
   -i,--identifier TEXT        File identifier
   -f,--force                  Replace any existing signatures
+  -v,--verbose                Report each signed file on stderr
   --entitlements TEXT         Entitlements plist
   --generate-entitlement-der  Also embed DER-encoded entitlements
   --timestamp[=none]          Accepted for compatibility; only =none is supported
